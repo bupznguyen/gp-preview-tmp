@@ -1,18 +1,36 @@
-/* Ghost Revenge GP — page chrome only; the game itself is all canvas. */
+/* Ghost Revenge GP — page frame only; the game itself is all canvas. The
+   canvas keeps its native 1280x720 size in normal flow so screenshots and
+   embeds always see the full frame. */
 html, body {
   margin: 0;
-  height: 100%;
-  overflow: hidden;
+  padding: 0;
   background: #10160f;
+  min-height: 100vh;
 }
-#game {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
+
+main {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 14px 8px 8px;
+  box-sizing: border-box;
+}
+
+canvas#game {
+  width: min(1280px, 98vw);
+  height: auto;
+  border-radius: 10px;
+  box-shadow: 0 12px 44px rgba(0, 0, 0, 0.55);
+  background: #1d2a1d;
   touch-action: none;
 }
+
+.hint {
+  color: #9db38f;
+  font: 14px system-ui, sans-serif;
+  margin: 9px 0 0;
+}
+
 /* Read aloud, never shown: the status line screen readers announce. */
 #status {
   position: absolute;
