@@ -1,17 +1,18 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ghost Revenge GP — the lap that runs backwards</title>
+<title>Ghost Revenge GP</title>
 <link rel="stylesheet" href="./style.css">
 </head>
 <body>
-<main>
-  <canvas id="game" width="1280" height="720" aria-label="Ghost Revenge GP: a top-down racing game. Lap 2 runs backwards and your own ghost races you. Arrow keys or WASD to drive, space to drift."></canvas>
-  <p class="hint">Ghost Revenge GP · lap 2 runs backwards · ↑ accelerate · ↓ brake · ← → steer · SPACE drift</p>
+<main class="stage">
+  <canvas id="game" width="1280" height="720" tabindex="0"
+    aria-label="Ghost Revenge GP racing game. Use arrow keys or WASD to drive, Space to drift, Enter to start."></canvas>
+  <p id="status" class="status" aria-live="polite">Ghost Revenge GP. Press Enter to race.</p>
+  <p class="hint">Arrows / WASD drive &middot; SPACE drift &middot; ENTER start / restart</p>
 </main>
-<p id="status" role="status" aria-live="polite"></p>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>

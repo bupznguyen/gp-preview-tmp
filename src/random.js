@@ -1,10 +1,8 @@
-// random.js — a tiny seeded RNG (mulberry32) so races and staged screenshot
-// scenes are deterministic for a given seed, plus small math helpers.
+// Seeded RNG (mulberry32) — deterministic replays, screenshots and sims.
 
-export function makeRng(seed) {
-  let a = (seed >>> 0) || 1;
-  return function rng() {
-    a |= 0;
+export function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
     a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
@@ -12,30 +10,29 @@ export function makeRng(seed) {
   };
 }
 
-export function randRange(rng, lo, hi) {
-  return lo + rng() * (hi - lo);
+export function range(rng, min, max) {
+  return min + rng() * (max - min);
 }
 
-export function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
+export function pick(rng, list) {
+  return list[Math.floor(rng() * list.length) % list.length];
+}
+
+export function clamp(v, min, max) {
+  return v < min ? min : v > max ? max : v;
 }
 
 export function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
-// Shortest signed angular difference from a to b, in (-PI, PI].
-export function angleDelta(a, b) {
-  let d = (b - a) % (Math.PI * 2);
-  if (d > Math.PI) d -= Math.PI * 2;
-  if (d < -Math.PI) d += Math.PI * 2;
-  return d;
+export function wrapAngle(a) {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
 }
 
-// Shortest signed difference between two arc positions on a loop of `total`.
-export function wrapDistance(delta, total) {
-  let d = delta % total;
-  if (d > total / 2) d -= total;
-  if (d < -total / 2) d += total;
-  return d;
+// Shortest signed angle from a to b.
+export function angleDelta(a, b) {
+  return wrapAngle(b - a);
 }

@@ -1,39 +1,60 @@
-// input.js — keyboard state for the player car, plus the "any key" edges the
-// title and finish screens use to start and restart.
+// Keyboard input: arrows/WASD to drive, SPACE to drift, ENTER to start and
+// restart. Works in the browser only; the headless sim feeds input objects
+// straight into the game step instead.
 
-export class Input {
-  constructor() {
-    this.keys = new Set();
-    this.pressedEdges = new Set();
-    window.addEventListener('keydown', (e) => {
-      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
-      if (!e.repeat) this.pressedEdges.add(e.key.toLowerCase());
-      this.keys.add(e.key.toLowerCase());
-    });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.key.toLowerCase()));
-    window.addEventListener('blur', () => this.keys.clear());
-  }
+const DRIVE_KEYS = {
+  ArrowUp: 'up', KeyW: 'up',
+  ArrowDown: 'down', KeyS: 'down',
+  ArrowLeft: 'left', KeyA: 'left',
+  ArrowRight: 'right', KeyD: 'right',
+  Space: 'drift',
+};
 
-  down(...names) {
-    return names.some((n) => this.keys.has(n));
-  }
+export function createInput() {
+  return {
+    up: false, down: false, left: false, right: false, drift: false,
+    enterPressed: false,
+    attached: false,
+    _down: null,
+    _up: null,
+  };
+}
 
-  // True once per physical press; consumed by the caller each frame.
-  pressed(...names) {
-    return names.some((n) => this.pressedEdges.has(n));
-  }
+export function attachInput(input, element) {
+  if (input.attached || typeof window === 'undefined') return input;
+  const down = (e) => {
+    const key = DRIVE_KEYS[e.code];
+    if (key) { input[key] = true; e.preventDefault(); }
+    if (e.code === 'Enter') input.enterPressed = true;
+  };
+  const up = (e) => {
+    const key = DRIVE_KEYS[e.code];
+    if (key) { input[key] = false; e.preventDefault(); }
+  };
+  const blur = () => {
+    input.up = input.down = input.left = input.right = input.drift = false;
+  };
+  window.addEventListener('keydown', down);
+  window.addEventListener('keyup', up);
+  window.addEventListener('blur', blur);
+  input._down = down;
+  input._up = up;
+  input._blur = blur;
+  input.attached = true;
+  if (element && element.focus) element.focus();
+  return input;
+}
 
-  endFrame() {
-    this.pressedEdges.clear();
-  }
+export function consumeEnter(input) {
+  const pressed = input.enterPressed;
+  input.enterPressed = false;
+  return pressed;
+}
 
-  playerControl() {
-    const steer = (this.down('arrowright', 'd') ? 1 : 0) - (this.down('arrowleft', 'a') ? 1 : 0);
-    return {
-      steer,
-      throttle: this.down('arrowup', 'w') ? 1 : 0,
-      brake: this.down('arrowdown', 's'),
-      drift: this.down(' ', 'shift'),
-    };
-  }
+// A plain input snapshot the game step consumes (also what the sim passes).
+export function snapshot(input) {
+  return {
+    up: input.up, down: input.down, left: input.left,
+    right: input.right, drift: input.drift,
+  };
 }

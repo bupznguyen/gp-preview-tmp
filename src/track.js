@@ -1,134 +1,144 @@
-// track.js — builds the circuit from its control points (Catmull-Rom spline,
-// densely sampled) and answers the geometry questions the cars and renderer
-// ask: where is arc position s, how far is this car from the centreline, how
-// sharp is the corner ahead.
+// Track: a closed Catmull-Rom loop resampled into a dense centreline.
+// Everything the race needs — progress, direction, chevrons, puddles, the
+// start line — is derived from the samples, so forward and reverse laps share
+// exactly the same geometry.
 
-import { TRACK_CONTROL_POINTS, TRACK_HALF_WIDTH, TRACK_SAMPLES } from './config.js';
-import { clamp, wrapDistance } from './random.js';
+import { TRACK, TRACK_POINTS, PUDDLES } from './config.js';
+import { clamp } from './random.js';
 
+// One Catmull-Rom segment between p1 and p2, with p0/p3 as neighbours.
 function catmullRom(p0, p1, p2, p3, t) {
   const t2 = t * t;
   const t3 = t2 * t;
-  return {
-    x: 0.5 * (2 * p1.x + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
-    y: 0.5 * (2 * p1.y + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
-  };
+  const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t
+    + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
+    + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+  const y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t
+    + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
+    + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+  return [x, y];
 }
 
-export function buildTrack() {
-  const ctrl = TRACK_CONTROL_POINTS;
-  const n = ctrl.length;
+export function buildTrack(points = TRACK_POINTS, width = TRACK.width) {
+  const n = points.length;
   const raw = [];
-  const perSegment = Math.ceil(TRACK_SAMPLES / n);
-  for (let i = 0; i < n; i += 1) {
-    const p0 = ctrl[(i - 1 + n) % n];
-    const p1 = ctrl[i];
-    const p2 = ctrl[(i + 1) % n];
-    const p3 = ctrl[(i + 2) % n];
-    for (let j = 0; j < perSegment; j += 1) raw.push(catmullRom(p0, p1, p2, p3, j / perSegment));
+  // Sample the spline densely, then thin it to ~sampleStep spacing.
+  for (let i = 0; i < n; i++) {
+    const p0 = points[(i - 1 + n) % n];
+    const p1 = points[i];
+    const p2 = points[(i + 1) % n];
+    const p3 = points[(i + 2) % n];
+    for (let k = 0; k < 64; k++) raw.push(catmullRom(p0, p1, p2, p3, k / 64));
   }
-  // Cumulative arc length at each sample; tangents from neighbours.
-  const count = raw.length;
-  const cum = new Array(count + 1).fill(0);
-  for (let i = 1; i <= count; i += 1) {
-    const a = raw[i - 1];
-    const b = raw[i % count];
-    cum[i] = cum[i - 1] + Math.hypot(b.x - a.x, b.y - a.y);
-  }
-  const total = cum[count];
-  const samples = raw.map((p, i) => {
-    const prev = raw[(i - 1 + count) % count];
-    const next = raw[(i + 1) % count];
-    const ang = Math.atan2(next.y - prev.y, next.x - prev.x);
-    return { x: p.x, y: p.y, tx: Math.cos(ang), ty: Math.sin(ang), angle: ang, s: cum[i] };
-  });
-  // The start/finish line sits on the bottom straight, just east of its west end.
-  let startS = 0;
-  let best = Infinity;
-  for (const sm of samples) {
-    const d = Math.hypot(sm.x - 470, sm.y - 608);
-    if (d < best) { best = d; startS = sm.s; }
-  }
-  return { samples, total, halfWidth: TRACK_HALF_WIDTH, startS };
-}
-
-// Point + tangent at undirected arc position s (wraps around the loop).
-export function sampleAt(track, s) {
-  const { samples, total } = track;
-  let target = s % total;
-  if (target < 0) target += total;
-  let lo = 0;
-  let hi = samples.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (samples[mid].s < target) lo = mid + 1; else hi = mid;
-  }
-  const idx = lo % samples.length;
-  const cur = samples[idx];
-  const prev = samples[(idx - 1 + samples.length) % samples.length];
-  const segLen = (cur.s - prev.s + total) % total || 1;
-  const frac = clamp(((target - prev.s + total) % total) / segLen, 0, 1);
-  return {
-    x: prev.x + (cur.x - prev.x) * frac,
-    y: prev.y + (cur.y - prev.y) * frac,
-    tx: cur.tx,
-    ty: cur.ty,
-    angle: cur.angle,
-    idx,
-  };
-}
-
-// Nearest centreline sample to (x, y), searching a window around hintIdx so a
-// car is tracked continuously instead of snapping across the infield.
-export function locate(track, x, y, hintIdx) {
-  const { samples } = track;
-  const count = samples.length;
-  let bestIdx = hintIdx;
-  let bestD2 = Infinity;
-  const WINDOW = 90;
-  for (let k = -WINDOW; k <= WINDOW; k += 1) {
-    const i = (hintIdx + k + count * 2) % count;
-    const dx = samples[i].x - x;
-    const dy = samples[i].y - y;
-    const d2 = dx * dx + dy * dy;
-    if (d2 < bestD2) { bestD2 = d2; bestIdx = i; }
-  }
-  const sm = samples[bestIdx];
-  // Lateral offset: positive to the left of travel direction.
-  const lat = -(x - sm.x) * sm.ty + (y - sm.y) * sm.tx;
-  return { idx: bestIdx, s: sm.s, lat, dist: Math.sqrt(bestD2) };
-}
-
-// Tangent-angle change (radians of turning) accumulated over the next
-// `lookAhead` px of travel in direction dir starting at directed distance.
-export function curvatureAhead(track, distDirected, dir, lookAhead) {
-  const steps = 6;
-  let turn = 0;
-  let prev = null;
-  for (let i = 0; i <= steps; i += 1) {
-    const q = distDirected + (lookAhead * i) / steps;
-    const s = dir > 0 ? q : -q;
-    const sm = sampleAt(track, s);
-    if (prev !== null) {
-      let d = sm.angle - prev;
-      while (d > Math.PI) d -= Math.PI * 2;
-      while (d < -Math.PI) d += Math.PI * 2;
-      turn += Math.abs(d);
+  const samples = [];
+  let acc = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const p = raw[i];
+    const q = raw[(i + 1) % raw.length];
+    const d = Math.hypot(q[0] - p[0], q[1] - p[1]);
+    acc += d;
+    if (acc >= TRACK.sampleStep || samples.length === 0) {
+      acc -= TRACK.sampleStep; // carry the remainder: spacing stays ~sampleStep
+      samples.push({ x: p[0], y: p[1], angle: 0, cum: 0 });
     }
-    prev = sm.angle;
   }
-  return turn;
+  // Tangents and cumulative distances.
+  let length = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const a = samples[i];
+    const b = samples[(i + 1) % samples.length];
+    a.angle = Math.atan2(b.y - a.y, b.x - a.x);
+    a.cum = length;
+    length += Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  // The start line is the sample nearest the configured start point.
+  let startIndex = 0;
+  let best = Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    const d = Math.hypot(samples[i].x - TRACK.startPoint[0], samples[i].y - TRACK.startPoint[1]);
+    if (d < best) { best = d; startIndex = i; }
+  }
+  const puddles = PUDDLES.map((p) => {
+    const idx = Math.floor(p.at * samples.length) % samples.length;
+    const s = samples[idx];
+    return { x: s.x, y: s.y, radius: p.radius, sample: idx };
+  });
+  return { samples, length, width, startIndex, puddles };
 }
 
-// Convert a continuous directed distance into an undirected arc position.
-export function directedToArc(track, distDirected, dir) {
-  const q = dir > 0 ? distDirected : -distDirected;
-  let s = q % track.total;
-  if (s < 0) s += track.total;
-  return s;
+export function sampleCount(track) {
+  return track.samples.length;
 }
 
-export function directedDelta(track, prevS, newS, dir) {
-  const raw = dir > 0 ? newS - prevS : prevS - newS;
-  return wrapDistance(raw, track.total);
+export function sampleAt(track, index) {
+  const n = track.samples.length;
+  return track.samples[((index % n) + n) % n];
+}
+
+// Nearest centreline sample to (x, y), searching a window around a hint so
+// the lookup stays O(window) per frame instead of O(track).
+export function nearestSample(track, x, y, hint = 0, window = 60) {
+  const n = track.samples.length;
+  let bestIdx = hint;
+  let bestD = Infinity;
+  let bestLat = 0;
+  for (let k = -window; k <= window; k++) {
+    const i = ((hint + k) % n + n) % n;
+    const s = track.samples[i];
+    const dx = x - s.x;
+    const dy = y - s.y;
+    const d = dx * dx + dy * dy;
+    if (d < bestD) {
+      bestD = d;
+      bestIdx = i;
+      // Signed lateral offset: positive = left of travel direction.
+      bestLat = -dx * Math.sin(s.angle) + dy * Math.cos(s.angle);
+    }
+  }
+  return { index: bestIdx, distance: Math.sqrt(bestD), lateral: bestLat };
+}
+
+// Race progress in "track lengths": lap + fraction along the loop, measured
+// in the current travel direction. direction is +1 forward, -1 reverse.
+export function progressAt(track, sampleIndex, lap, direction) {
+  const n = track.samples.length;
+  const rel = ((sampleIndex - track.startIndex) % n + n) % n;
+  const frac = direction > 0 ? rel / n : 1 - rel / n;
+  return lap + frac;
+}
+
+// Where a car should aim next: a point `ahead` px along the centreline from
+// its sample, in the current direction, with a lateral offset.
+export function lookaheadPoint(track, sampleIndex, direction, ahead, lateral = 0) {
+  const n = track.samples.length;
+  const steps = Math.round(ahead / TRACK.sampleStep) * direction;
+  const s = sampleAt(track, sampleIndex + steps);
+  const nx = -Math.sin(s.angle);
+  const ny = Math.cos(s.angle);
+  return { x: s.x + nx * lateral, y: s.y + ny * lateral, angle: s.angle };
+}
+
+export function isOnTrack(track, x, y, hint) {
+  const near = nearestSample(track, x, y, hint);
+  return { on: near.distance <= track.width / 2, near };
+}
+
+export function puddleAt(track, x, y) {
+  for (const p of track.puddles) {
+    if (Math.hypot(x - p.x, y - p.y) <= p.radius) return p;
+  }
+  return null;
+}
+
+// Chevron markers painted on the road, one per chevronEvery samples.
+export function chevronList(track) {
+  const out = [];
+  for (let i = 0; i < track.samples.length; i += TRACK.chevronEvery) {
+    out.push(sampleAt(track, i));
+  }
+  return out;
+}
+
+export function clampLateral(v) {
+  return clamp(v, -TRACK.width / 2 + 12, TRACK.width / 2 - 12);
 }

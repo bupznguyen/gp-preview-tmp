@@ -1,89 +1,149 @@
-// effects.js — the juice that makes speed readable without sound: skid marks
-// that fade, drift smoke, kerb scrape sparks, rain streaks and finish-line
-// confetti. All particles live in plain arrays the race updates and the
-// renderer draws.
+// Effects: particles (smoke, sparks, dust, confetti, rain, spray), fading
+// skid marks, and floating banners. All state lives here; nothing here reads
+// the DOM, so a headless sim can drive it too.
 
-import { randRange } from './random.js';
+import { mulberry32, range, clamp } from './random.js';
 
-export class Effects {
-  constructor(rng) {
-    this.rng = rng;
-    this.skids = []; // { x1, y1, x2, y2, life }
-    this.parts = []; // { x, y, vx, vy, life, maxLife, size, color, gravity, drag }
-    this.rainDrops = [];
-    this.shake = 0;
-  }
+export function createEffects(seed = 7) {
+  return {
+    rng: mulberry32(seed),
+    particles: [],
+    skids: [], // {x1,y1,x2,y2,life}
+    rain: [],
+    banners: [], // {text, sub, t, life}
+  };
+}
 
-  addSkid(x1, y1, x2, y2) {
-    this.skids.push({ x1, y1, x2, y2, life: 9 });
-    if (this.skids.length > 700) this.skids.splice(0, this.skids.length - 700);
-  }
+function addParticle(fx, p) {
+  if (fx.particles.length > 420) fx.particles.shift();
+  fx.particles.push(p);
+}
 
-  burst(x, y, n, opts) {
-    for (let i = 0; i < n; i += 1) {
-      const a = this.rng() * Math.PI * 2;
-      const sp = randRange(this.rng, opts.spLo, opts.spHi);
-      this.parts.push({
-        x, y,
-        vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp,
-        life: 0,
-        maxLife: randRange(this.rng, opts.lifeLo, opts.lifeHi),
-        size: randRange(this.rng, opts.sizeLo, opts.sizeHi),
-        color: opts.colors[Math.floor(this.rng() * opts.colors.length)],
-        gravity: opts.gravity || 0,
-        drag: opts.drag || 0,
-      });
-    }
-    if (this.parts.length > 900) this.parts.splice(0, this.parts.length - 900);
-  }
-
-  smoke(x, y) {
-    this.burst(x, y, 1, {
-      spLo: 4, spHi: 22, lifeLo: 0.4, lifeHi: 0.9, sizeLo: 3, sizeHi: 7,
-      colors: ['rgba(225,225,225,0.35)', 'rgba(200,200,200,0.28)'], drag: 1.4,
+export function spawnSmoke(fx, x, y, angle, strength = 1) {
+  const n = Math.round(2 * strength);
+  for (let i = 0; i < n; i++) {
+    addParticle(fx, {
+      kind: 'smoke',
+      x: x + range(fx.rng, -6, 6),
+      y: y + range(fx.rng, -6, 6),
+      vx: Math.cos(angle + Math.PI / 2) * range(fx.rng, -14, 14),
+      vy: Math.sin(angle + Math.PI / 2) * range(fx.rng, -14, 14),
+      life: range(fx.rng, 0.5, 0.9),
+      maxLife: 0.9,
+      size: range(fx.rng, 5, 10) * strength,
     });
   }
+}
 
-  sparks(x, y) {
-    this.burst(x, y, 5, {
-      spLo: 40, spHi: 130, lifeLo: 0.15, lifeHi: 0.4, sizeLo: 1, sizeHi: 2.4,
-      colors: ['#ffd166', '#ffb703', '#fff3b0'], gravity: 160, drag: 0.4,
+export function spawnSparks(fx, x, y) {
+  for (let i = 0; i < 10; i++) {
+    const a = fx.rng() * Math.PI * 2;
+    const s = range(fx.rng, 60, 220);
+    addParticle(fx, {
+      kind: 'spark',
+      x, y,
+      vx: Math.cos(a) * s,
+      vy: Math.sin(a) * s,
+      life: range(fx.rng, 0.15, 0.4),
+      maxLife: 0.4,
+      size: range(fx.rng, 1.5, 3),
     });
-    this.shake = Math.min(this.shake + 2.2, 5);
   }
+}
 
-  confetti(x, y) {
-    this.burst(x, y, 90, {
-      spLo: 30, spHi: 190, lifeLo: 0.9, lifeHi: 2.1, sizeLo: 2.5, sizeHi: 5,
-      colors: ['#ffd166', '#e63946', '#00b4d8', '#9b5de5', '#80ed99', '#f4a261'], gravity: 120, drag: 1.1,
+export function spawnDust(fx, x, y) {
+  addParticle(fx, {
+    kind: 'dust',
+    x: x + range(fx.rng, -8, 8),
+    y: y + range(fx.rng, -8, 8),
+    vx: range(fx.rng, -10, 10),
+    vy: range(fx.rng, -10, 10),
+    life: 0.6,
+    maxLife: 0.6,
+    size: range(fx.rng, 6, 12),
+  });
+}
+
+export function spawnSpray(fx, x, y) {
+  for (let i = 0; i < 3; i++) {
+    addParticle(fx, {
+      kind: 'spray',
+      x: x + range(fx.rng, -10, 10),
+      y: y + range(fx.rng, -10, 10),
+      vx: range(fx.rng, -30, 30),
+      vy: range(fx.rng, -50, -10),
+      life: range(fx.rng, 0.25, 0.5),
+      maxLife: 0.5,
+      size: range(fx.rng, 1.5, 3),
     });
   }
+}
 
-  update(dt, raining, viewW, viewH) {
-    for (const s of this.skids) s.life -= dt;
-    this.skids = this.skids.filter((s) => s.life > 0);
-    for (const p of this.parts) {
-      p.life += dt;
-      p.vy += (p.gravity || 0) * dt;
-      if (p.drag) { p.vx -= p.vx * p.drag * dt; p.vy -= p.vy * p.drag * dt; }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-    }
-    this.parts = this.parts.filter((p) => p.life < p.maxLife);
-    this.shake = Math.max(0, this.shake - dt * 9);
-    if (raining) {
-      for (let i = 0; i < 5; i += 1) {
-        this.rainDrops.push({
-          x: this.rng() * (viewW + 120) - 60,
-          y: -12,
-          vx: -68,
-          vy: 660,
-          len: randRange(this.rng, 11, 20),
-        });
-      }
-    }
-    for (const d of this.rainDrops) { d.x += d.vx * dt; d.y += d.vy * dt; }
-    this.rainDrops = this.rainDrops.filter((d) => d.y < viewH + 16);
+export function spawnConfetti(fx, x, y, count = 90) {
+  const colors = ['#ffd94d', '#e8352c', '#57e6ff', '#a259ff', '#19c2b8', '#f5f5f5'];
+  for (let i = 0; i < count; i++) {
+    addParticle(fx, {
+      kind: 'confetti',
+      x: x + range(fx.rng, -160, 160),
+      y: y + range(fx.rng, -30, 10),
+      vx: range(fx.rng, -40, 40),
+      vy: range(fx.rng, 40, 160),
+      life: range(fx.rng, 1.2, 2.4),
+      maxLife: 2.4,
+      size: range(fx.rng, 3, 6),
+      color: colors[Math.floor(fx.rng() * colors.length)],
+      spin: range(fx.rng, -6, 6),
+      rot: fx.rng() * Math.PI,
+    });
   }
+}
+
+export function spawnRain(fx, width, height, count = 60) {
+  fx.rain = [];
+  for (let i = 0; i < count; i++) {
+    fx.rain.push({
+      x: fx.rng() * width,
+      y: fx.rng() * height,
+      speed: range(fx.rng, 500, 800),
+      len: range(fx.rng, 10, 22),
+    });
+  }
+}
+
+export function addSkid(fx, x1, y1, x2, y2) {
+  fx.skids.push({ x1, y1, x2, y2, life: 2.2 });
+  if (fx.skids.length > 240) fx.skids.shift();
+}
+
+export function showBanner(fx, text, sub = '', life = 2.2) {
+  fx.banners.push({ text, sub, t: 0, life });
+  if (fx.banners.length > 2) fx.banners.shift();
+}
+
+export function updateEffects(fx, dt, width, height) {
+  for (const p of fx.particles) {
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 1 - 1.2 * dt;
+    p.vy *= 1 - 1.2 * dt;
+    if (p.kind === 'confetti') { p.vy += 60 * dt; p.rot += p.spin * dt; }
+    p.life -= dt;
+  }
+  fx.particles = fx.particles.filter((p) => p.life > 0);
+  for (const s of fx.skids) s.life -= dt;
+  fx.skids = fx.skids.filter((s) => s.life > 0);
+  for (const b of fx.banners) b.t += dt;
+  fx.banners = fx.banners.filter((b) => b.t < b.life);
+  for (const r of fx.rain) {
+    r.y += r.speed * dt;
+    r.x += r.speed * 0.12 * dt;
+    if (r.y > height) { r.y = -20; r.x = fx.rng() * width; }
+    if (r.x > width) r.x = -10;
+  }
+}
+
+export function bannerAlpha(b) {
+  const fadeIn = clamp(b.t / 0.25, 0, 1);
+  const fadeOut = clamp((b.life - b.t) / 0.5, 0, 1);
+  return Math.min(fadeIn, fadeOut);
 }

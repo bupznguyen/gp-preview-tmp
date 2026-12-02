@@ -1,329 +1,337 @@
-// main.js — the race director and the game loop. Owns the state machine
-// (title → countdown → racing → finish), the lap/direction rules that make
-// the twist work, ghost recording and playback, the race clock, standings,
-// banners and sound cues. shots.js stages deterministic scenes on top of a
-// Race for the screenshots.
+// Ghost Revenge GP — game core: state machine, race rules, lap/ghost logic.
+// Title → countdown → 3 laps → finish. Lap 1 forward, lap 2 REVERSE with
+// your lap-1 ghost racing you backwards, lap 3 rain. The 80-second storm
+// clock ends the run if you dawdle.
 
-import { VIEW_W, VIEW_H, TOTAL_LAPS, RACE_CLOCK_SECONDS, RACE_SEED_DEFAULT, LAP_DIRECTIONS, LAP_RAIN, PLAYER_STYLE, RIVAL_STYLES, CAR } from './config.js';
-import { makeRng } from './random.js';
-import { buildTrack } from './track.js';
-import { Car, Ghost, aiControl, resolveCollisions } from './car.js';
-import { Effects } from './effects.js';
-import { Renderer } from './render.js';
-import { Input } from './input.js';
-import { Sound } from './sound.js';
-import { stageShot } from './shots.js';
+import { VIEW, RACE, RIVALS, PLAYER, CAR, TRACK } from './config.js';
+import { clamp, mulberry32 } from './random.js';
+import { buildTrack, sampleAt, nearestSample, progressAt } from './track.js';
+import { createCar, stepCar, stepRival, recordPose, ghostPoseAt, collide, updateProgress } from './car.js';
+import { createEffects, spawnSmoke, spawnSparks, spawnDust, spawnSpray, spawnConfetti, spawnRain, addSkid, showBanner, updateEffects } from './effects.js';
+import { createInput, attachInput, consumeEnter, snapshot } from './input.js';
+import { createSound, ensureAudio, setEngine, playCountdownBeep, playBump, playFanfare, playStormOut } from './sound.js';
+import { render, formatRaceTime } from './render.js';
 
-export class Race {
-  constructor(seed) {
-    this.seed = seed;
-    this.rng = makeRng(seed);
-    this.track = buildTrack();
-    this.effects = new Effects(makeRng(seed * 31 + 5));
-    this.mode = 'title';
-    this.raceTime = 0;
-    this.clock = RACE_CLOCK_SECONDS;
-    this.countdownT = 0;
-    this.countStep = -1;
-    this.banner = null;
-    this.result = null;
-    this.autopilot = false;
-    this.buildField();
-    this.resetToGrid();
-  }
+const GRID_SPACING = 46;
 
-  buildField() {
-    this.player = new Car(this.track, PLAYER_STYLE, { isPlayer: true });
-    this.playerAiProfile = { topFactor: 1.0, wander: 4, caution: 0.98, phase: 0 };
-    this.cars = [this.player];
-    RIVAL_STYLES.forEach((style, i) => {
-      const car = new Car(this.track, style, {
-        ai: { topFactor: style.topFactor, wander: style.wander, caution: style.caution, phase: i * 2.13 + 0.7 },
-      });
-      this.cars.push(car);
-    });
-  }
-
-  resetToGrid() {
-    const dir = LAP_DIRECTIONS[0];
-    const gaps = [26, 62, 98, 134];
-    const lats = [-17, 17, -17, 17];
-    // Player starts last on the grid: the whole field is the first hill to climb.
-    const order = [this.cars[1], this.cars[2], this.cars[3], this.player];
-    order.forEach((car, i) => car.placeOnGrid(dir, gaps[i], lats[i]));
-    this.lapTimes = [];
-    this.lapStartTime = 0;
-    this.recorder = new Ghost();
-    this.ghostSource = null;
-    this.ghostReversed = false;
-    this.ghostLapDuration = 0;
-    this.clock = RACE_CLOCK_SECONDS;
-    this.raceTime = 0;
-    this.banner = null;
-    this.result = null;
-  }
-
-  get playerDir() {
-    return LAP_DIRECTIONS[Math.min(this.player.lapsDone, TOTAL_LAPS - 1)];
-  }
-
-  get raining() {
-    return LAP_RAIN[Math.min(this.player.lapsDone, TOTAL_LAPS - 1)];
-  }
-
-  startRace(sound) {
-    this.resetToGrid();
-    this.mode = 'countdown';
-    this.countdownT = 0;
-    this.countStep = -1;
-    if (sound) sound.ensure();
-  }
-
-  setBanner(text, sub, color, duration = 2.6) {
-    this.banner = { text, sub, color, t: 0, duration };
-  }
-
-  standings() {
-    return [...this.cars].sort((a, b) => b.raceDist - a.raceDist);
-  }
-
-  playerPosition() {
-    return this.standings().indexOf(this.player) + 1;
-  }
-
-  ghostPoseNow() {
-    if (!this.ghostSource || this.player.lapsDone === 0 || this.player.finished) return null;
-    const elapsed = this.raceTime - this.lapStartTime;
-    return this.ghostSource.poseAt(elapsed, this.ghostReversed);
-  }
-
-  ghostGapSeconds() {
-    if (!this.ghostSource || this.player.lapsDone === 0 || this.ghostLapDuration <= 0) return null;
-    const elapsed = this.raceTime - this.lapStartTime;
-    const ghostDist = Math.min(elapsed / this.ghostLapDuration, 1) * this.track.total;
-    const speed = Math.max(this.player.speedPx(), 60);
-    return (this.player.lapPos - ghostDist) / speed;
-  }
-
-  onPlayerLap(sound) {
-    const lapTime = this.raceTime - this.lapStartTime;
-    this.lapTimes.push(lapTime);
-    this.lapStartTime = this.raceTime;
-    // The lap just driven becomes the ghost of the next one.
-    this.ghostSource = this.recorder;
-    this.ghostLapDuration = lapTime;
-    this.recorder = new Ghost();
-    const done = this.player.lapsDone;
-    this.ghostReversed = LAP_DIRECTIONS[Math.min(done, TOTAL_LAPS - 1)] !== LAP_DIRECTIONS[done - 1];
-    if (done >= TOTAL_LAPS) {
-      this.finishRace(sound);
-      return;
-    }
-    if (LAP_DIRECTIONS[done] < 0) {
-      this.setBanner('LAP 2 — REVERSE!', 'The track runs backwards. Your ghost joins the race.', '#ff5964');
-    } else {
-      this.setBanner('FINAL LAP — RAIN!', 'The storm arrives. Grip is low — brake early.', '#ffd166');
-    }
-    if (sound) sound.lapJingle(LAP_DIRECTIONS[done] < 0);
-  }
-
-  finishRace(sound) {
-    this.mode = 'finish';
-    const position = this.playerPosition();
-    const won = position === 1;
-    const total = this.lapTimes.reduce((a, b) => a + b, 0);
-    const best = Math.min(...this.lapTimes);
-    const fmt = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
-    this.result = {
-      won,
-      position,
-      headline: won
-        ? 'You outran the field — and yourself.'
-        : position === 2
-          ? 'Beaten by a nose. The ghost sends its regards.'
-          : 'The revenge lap giveth, and it taketh away.',
-      timeText: fmt(total),
-      bestLapText: fmt(best),
-      ghostLine: this.lapTimes.length >= 2
-        ? `Your lap-1 ghost ran ${fmt(this.lapTimes[0])} — your final lap: ${fmt(this.lapTimes[this.lapTimes.length - 1])}.`
-        : 'No ghost finished forming. Suspicious.',
+export function createGame(canvas, opts = {}) {
+  const ctx = canvas ? canvas.getContext('2d') : null;
+  const track = buildTrack();
+  const fx = createEffects(opts.seed ?? 7);
+  const game = {
+    canvas, ctx, track, fx,
+    phase: 'title',
+    lap: 1,
+    direction: 1,
+    clock: RACE.stormSeconds,
+    raceTime: 0,
+    countdownT: 0,
+    countdownText: '3',
+    _lastBeep: 4,
+    cars: [],
+    player: null,
+    ghosts: [], // {poses, reverse, label, pose, sample}
+    recordings: { lap1: [], lap2: [] },
+    bestLap: 0,
+    ghostBestLap: 0,
+    ghostBeat: false,
+    stormOut: false,
+    standings: { position: 4, order: ['VOLT', 'MIRA', 'JUNIPER', 'YOU'] },
+    input: createInput(),
+    sound: createSound(),
+    statusEl: opts.statusEl ?? null,
+    _statusT: 0,
+    _prevRel: 0,
+    _lapStart: 0,
+    _raf: 0,
+    _lastT: 0,
+    _running: false,
+    seed: opts.seed ?? 7,
+  };
+  game.placeOnGrid = () => placeOnGrid(game);
+  game.startRace = () => startRace(game);
+  game.step = (dt, inputSnap) => stepGame(game, dt, inputSnap);
+  game.hudState = () => hudState(game);
+  game.renderOnce = () => { if (ctx) render(ctx, game); };
+  game.stop = () => { game._running = false; if (game._raf) cancelAnimationFrame(game._raf); };
+  placeOnGrid(game);
+  if (opts.autoStart !== false && typeof window !== 'undefined') {
+    attachInput(game.input, canvas);
+    game._running = true;
+    game._lastT = performance.now();
+    const loop = (t) => {
+      if (!game._running) return;
+      const dt = clamp((t - game._lastT) / 1000, 0, 0.05);
+      game._lastT = t;
+      stepGame(game, dt, snapshot(game.input));
+      if (ctx) render(ctx, game);
+      game._raf = requestAnimationFrame(loop);
     };
-    const sm = { x: this.player.x, y: this.player.y };
-    this.effects.confetti(sm.x, sm.y);
-    if (sound) sound.finishJingle();
+    game._raf = requestAnimationFrame(loop);
   }
-
-  timeOut(sound) {
-    if (this.mode !== 'racing') return;
-    this.mode = 'finish';
-    const position = this.playerPosition();
-    const fmt = (t) => `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`;
-    this.result = {
-      won: false,
-      position,
-      headline: 'Out of time — the storm took the race.',
-      timeText: '—',
-      bestLapText: this.lapTimes.length ? fmt(Math.min(...this.lapTimes)) : '—',
-      ghostLine: 'Finish all 3 laps before the clock dies to settle the score.',
-    };
-    void sound;
-  }
-
-  // Advance the whole race by dt seconds (fixed-step friendly).
-  update(dt, input, sound) {
-    if (this.banner) {
-      this.banner.t += dt;
-      if (this.banner.t >= this.banner.duration) this.banner = null;
-    }
-    this.effects.update(dt, this.mode === 'racing' && this.raining, VIEW_W, VIEW_H);
-
-    if (this.mode === 'countdown') {
-      this.countdownT += dt;
-      const step = Math.floor(this.countdownT);
-      if (step !== this.countStep && step <= 3) {
-        this.countStep = step;
-        if (sound) sound.countBeep(step >= 3);
-      }
-      if (this.countdownT >= 3.4) {
-        this.mode = 'racing';
-        this.lapStartTime = 0;
-        this.raceTime = 0;
-      }
-      return;
-    }
-    if (this.mode !== 'racing') return;
-
-    this.raceTime += dt;
-    this.clock -= dt;
-    if (this.clock <= 0) {
-      this.clock = 0;
-      this.timeOut(sound);
-      return;
-    }
-
-    for (const car of this.cars) {
-      const carDir = LAP_DIRECTIONS[Math.min(car.lapsDone, TOTAL_LAPS - 1)];
-      const carRain = LAP_RAIN[Math.min(car.lapsDone, TOTAL_LAPS - 1)];
-      let control;
-      let topSpeed;
-      if (car.isPlayer && !this.autopilot) {
-        control = input ? input.playerControl() : { steer: 0, throttle: 0, brake: false, drift: false };
-        topSpeed = CAR.baseTopSpeed;
-      } else if (car.isPlayer && this.autopilot) {
-        car.ai = this.playerAiProfile; // aiControl only reads the car
-        control = aiControl(car, this.track, carDir, carRain, this.player.raceDist, this.raceTime);
-        topSpeed = control.topSpeed;
-      } else {
-        control = aiControl(car, this.track, carDir, carRain, this.player.raceDist, this.raceTime);
-        topSpeed = control.topSpeed;
-      }
-      const wasLaps = car.lapsDone;
-      const ev = car.update(dt, control, { dir: carDir, rain: carRain, topSpeed });
-      if (car.isPlayer && ev.crossedLine && car.lapsDone > wasLaps) this.onPlayerLap(sound);
-      if (!car.isPlayer && car.lapsDone >= TOTAL_LAPS && !car.finished) {
-        car.finished = true;
-        car.finishTime = this.raceTime;
-      }
-      // Tyre feedback: skid marks and smoke while sliding, sparks on the kerb.
-      const fx = Math.cos(car.angle);
-      const fy = Math.sin(car.angle);
-      const vl = -car.vx * fy + car.vy * fx;
-      const spd = car.speedPx();
-      const rearX = car.x - fx * CAR.length * 0.32;
-      const rearY = car.y - fy * CAR.length * 0.32;
-      if ((car.drifting || Math.abs(vl) > 42) && spd > 70) {
-        const nx = -fy;
-        const ny = fx;
-        const w = CAR.width / 2 - 2;
-        if (car.prevRear) {
-          this.effects.addSkid(car.prevRear.lx, car.prevRear.ly, rearX + nx * w, rearY + ny * w);
-          this.effects.addSkid(car.prevRear.rx, car.prevRear.ry, rearX - nx * w, rearY - ny * w);
-        }
-        car.prevRear = { lx: rearX + nx * w, ly: rearY + ny * w, rx: rearX - nx * w, ry: rearY - ny * w };
-        if (car.drifting && Math.random() < 0.5) this.effects.smoke(rearX, rearY);
-      } else {
-        car.prevRear = null;
-      }
-      if (car.onKerb && spd > 210 && Math.random() < 0.3) this.effects.sparks(car.x, car.y);
-    }
-    resolveCollisions(this.cars, (x, y) => this.effects.sparks(x, y));
-    if (!this.player.finished) this.recorder.record(dt, this.player);
-    if (sound) sound.setEngine(Math.abs(this.player.forwardSpeed()) / CAR.baseTopSpeed, true);
-  }
-
-  view(blink) {
-    const race = {
-      lap: Math.min(this.player.lapsDone + 1, TOTAL_LAPS),
-      clock: this.clock,
-      position: this.playerPosition(),
-      fieldSize: this.cars.length,
-      standings: this.standings().map((c) => ({ name: c.style.name, isPlayer: c.isPlayer })),
-      speedKmh: Math.abs(this.player.forwardSpeed()) * 0.62,
-      drifting: this.player.drifting,
-      ghostGap: this.ghostGapSeconds(),
-    };
-    return {
-      mode: this.mode,
-      track: this.track,
-      cars: this.cars,
-      player: this.player,
-      playerStyle: PLAYER_STYLE,
-      ghostPose: this.mode === 'racing' || this.mode === 'finish' ? this.ghostPoseNow() : null,
-      effects: this.effects,
-      dir: this.playerDir,
-      raining: this.mode === 'racing' && this.raining,
-      race,
-      banner: this.banner,
-      countdownT: this.countdownT,
-      result: this.result,
-      blink,
-      shake: this.effects.shake,
-    };
-  }
+  return game;
 }
 
-// ---- boot (browser only) -------------------------------------------------
+function gridSpot(track, slot) {
+  // Slots behind the start line: P1 furthest ahead, P4 (the player) last.
+  const idx = track.startIndex - (slot + 1) * GRID_SPACING / TRACK.sampleStep;
+  const s = sampleAt(track, Math.round(idx));
+  const lateral = slot === 3 ? -24 : slot === 0 ? 24 : slot === 1 ? -24 : 24;
+  const nx = -Math.sin(s.angle);
+  const ny = Math.cos(s.angle);
+  return { x: s.x + nx * lateral, y: s.y + ny * lateral, angle: s.angle };
+}
 
-function boot() {
-  const canvas = document.getElementById('game');
-  const ctx = canvas.getContext('2d');
-  const params = new URLSearchParams(window.location.search);
-  const seed = Number(params.get('seed') || RACE_SEED_DEFAULT);
-  const race = new Race(seed);
-  const renderer = new Renderer(ctx, race.track);
-  const input = new Input();
-  const sound = new Sound();
-  const shotName = params.get('shot');
-  if (shotName) {
-    stageShot(race, shotName, renderer);
+function placeOnGrid(game) {
+  const { track } = game;
+  game.cars = [];
+  // Rivals take P1–P3, the player starts last.
+  for (let i = 0; i < RIVALS.length; i++) {
+    const spot = gridSpot(track, i);
+    const car = createCar(RIVALS[i], spot.x, spot.y, spot.angle);
+    car.sample = nearestSample(track, spot.x, spot.y, track.startIndex).index;
+    game.cars.push(car);
+  }
+  const spot = gridSpot(track, 3);
+  game.player = createCar(PLAYER, spot.x, spot.y, spot.angle);
+  game.player.sample = nearestSample(track, spot.x, spot.y, track.startIndex).index;
+  game.cars.push(game.player);
+  for (const car of game.cars) {
+    car._prevRel = relSample(car, track);
+    car._distSinceCross = 0;
+  }
+  game.ghosts = [];
+  game.recordings = { lap1: [], lap2: [] };
+  game.lap = 1;
+  game.direction = 1;
+  game.bestLap = 0;
+  game.ghostBestLap = 0;
+  game.ghostBeat = false;
+  game.stormOut = false;
+}
+
+// Lap tracking for one car (player and rivals alike): the grid sits behind
+// the line, so the first wrap is just the race start — a crossing only
+// counts as a lap after ~70% of the loop has been covered since the last one.
+function updateCarLap(game, car) {
+  const rel = relSample(car, game.track);
+  const n = game.track.samples.length;
+  let dc = game.track.samples[rel].cum - game.track.samples[car._prevRel].cum;
+  if (dc > game.track.length / 2) dc -= game.track.length;
+  if (dc < -game.track.length / 2) dc += game.track.length;
+  car._distSinceCross += Math.abs(dc);
+  const crossedForward = game.direction > 0 && car._prevRel > n * 0.9 && rel < n * 0.1;
+  const crossedReverse = game.direction < 0 && car._prevRel < n * 0.1 && rel > n * 0.9;
+  let crossed = false;
+  if (crossedForward || crossedReverse) {
+    if (car._distSinceCross > game.track.length * 0.7) {
+      car.lap += 1;
+      crossed = true;
+    }
+    car._distSinceCross = 0;
+  }
+  car._prevRel = rel;
+  return crossed;
+}
+
+function relSample(car, track) {
+  const n = track.samples.length;
+  return ((car.sample - track.startIndex) % n + n) % n;
+}
+
+function startRace(game) {
+  placeOnGrid(game);
+  game.phase = 'countdown';
+  game.countdownT = RACE.countdownSeconds;
+  game.countdownText = '3';
+  game._lastBeep = 4;
+  game.clock = RACE.stormSeconds;
+  game.raceTime = 0;
+  game._lapStart = 0;
+  ensureAudio(game.sound);
+  game._statusT = 0;
+}
+
+function gripForLap(game) {
+  return game.lap >= 3 ? 0.82 : 1; // rain grip on the last lap
+}
+
+function stepGame(game, dt, inputSnap) {
+  if (consumeEnter(game.input) && (game.phase === 'title' || game.phase === 'finish' || game.phase === 'stormout')) {
+    startRace(game);
     return;
   }
-  let last = performance.now();
-  let acc = 0;
-  const STEP = 1 / 60;
-  function frame(now) {
-    requestAnimationFrame(frame);
-    let dt = (now - last) / 1000;
-    last = now;
-    if (dt > 0.25) dt = 0.25;
-    acc += dt;
-    while (acc >= STEP) {
-      if (race.mode === 'title' && input.pressed('enter')) { sound.ensure(); race.startRace(sound); }
-      if (race.mode === 'finish' && input.pressed('enter')) race.startRace(sound);
-      race.update(STEP, input, sound);
-      acc -= STEP;
+  if (game.phase === 'countdown') {
+    game.countdownT -= dt;
+    const n = Math.ceil(game.countdownT);
+    game.countdownText = game.countdownT <= 0 ? 'GO!' : String(Math.max(1, n));
+    if (n < game._lastBeep && n >= 1) { game._lastBeep = n; playCountdownBeep(game.sound); }
+    if (game.countdownT <= 0) {
+      game.phase = 'race';
+      game._lapStart = 0;
+      playCountdownBeep(game.sound, true);
+      showBanner(game.fx, 'GO!', 'lap 1 — forward', 1.4);
     }
-    input.endFrame();
-    const blink = Math.floor(now / 550) % 2 === 0;
-    renderer.draw(race.view(blink));
-    const status = document.getElementById('status');
-    if (status) {
-      status.textContent = race.mode === 'racing'
-        ? `Lap ${Math.min(race.player.lapsDone + 1, TOTAL_LAPS)} of ${TOTAL_LAPS}, position ${race.playerPosition()} of ${race.cars.length}, speed ${Math.round(Math.abs(race.player.forwardSpeed()) * 0.62)} kilometres per hour.`
-        : `Ghost Revenge GP — ${race.mode}.`;
+    updateEffects(game.fx, dt, VIEW.width, VIEW.height);
+    return;
+  }
+  if (game.phase !== 'race') {
+    updateEffects(game.fx, dt, VIEW.width, VIEW.height);
+    updateStatusLine(game, dt);
+    return;
+  }
+
+  game.raceTime += dt;
+  game.clock -= dt;
+  if (game.clock <= 0) {
+    game.clock = 0;
+    game.phase = 'stormout';
+    game.stormOut = true;
+    playStormOut(game.sound);
+    showBanner(game.fx, 'THE STORM TOOK THE RACE', '', 3);
+    return;
+  }
+
+  // Player.
+  const prevX = game.player.x;
+  const prevY = game.player.y;
+  stepCar(game.player, inputSnap, dt, game.track, gripForLap(game));
+  if (game.player.drifting) {
+    addSkid(game.fx, prevX, prevY, game.player.x, game.player.y);
+    spawnSmoke(game.fx, game.player.x, game.player.y, game.player.angle, 1);
+  }
+  if (game.player.offTrack) spawnDust(game.fx, game.player.x, game.player.y);
+  if (game.player.inPuddle) spawnSpray(game.fx, game.player.x, game.player.y);
+  setEngine(game.sound, Math.abs(game.player.speed) / CAR.maxSpeed, game.player.drifting);
+
+  // Rivals.
+  for (const car of game.cars) {
+    if (car === game.player) continue;
+    stepRival(car, dt, game.track, game.direction, game.player.progress);
+  }
+
+  // Collisions: player vs each rival.
+  for (const car of game.cars) {
+    if (car === game.player) continue;
+    if (collide(game.player, car)) {
+      spawnSparks(game.fx, (game.player.x + car.x) / 2, (game.player.y + car.y) / 2);
+      playBump(game.sound);
     }
   }
-  requestAnimationFrame(frame);
+
+  // Record this lap for the ghost that races the next one.
+  const lapT = game.raceTime - game._lapStart;
+  if (game.lap === 1) recordPose(game.recordings.lap1, game.player, lapT);
+  if (game.lap === 2) recordPose(game.recordings.lap2, game.player, lapT);
+
+  // Ghosts race the current lap: lap-1 recording reversed on lap 2, forward
+  // again on lap 3.
+  for (const g of game.ghosts) {
+    g.pose = ghostPoseAt(g.poses, lapT, g.reverse);
+    if (g.pose) g.sample = nearestSample(game.track, g.pose.x, g.pose.y, g.sample ?? 0).index;
+  }
+
+  // Progress + standings.
+  for (const car of game.cars) updateProgress(car, game.track, game.direction);
+  updateStandings(game);
+
+  // Lap crossings for every car; the player's crossing drives the race.
+  for (const car of game.cars) {
+    if (updateCarLap(game, car) && car === game.player) onLapCross(game);
+  }
+
+  updateEffects(game.fx, dt, VIEW.width, VIEW.height);
+  updateStatusLine(game, dt);
 }
 
-if (typeof window !== 'undefined' && typeof document !== 'undefined') boot();
+function updateStandings(game) {
+  const order = [...game.cars].sort((a, b) => b.progress - a.progress);
+  game.standings = {
+    position: order.indexOf(game.player) + 1,
+    order: order.map((c) => c.name),
+  };
+}
+
+function onLapCross(game) {
+  const lapTime = game.raceTime - game._lapStart;
+  if (game.lap >= 1 && lapTime > 3) {
+    game.player.lapTimes.push(lapTime);
+    if (!game.bestLap || lapTime < game.bestLap) game.bestLap = lapTime;
+  }
+  game.lap += 1;
+  game._lapStart = game.raceTime;
+  if (game.lap === 2) {
+    game.direction = -1;
+    game.ghosts = [{ poses: game.recordings.lap1, reverse: true, label: 'LAP 1 GHOST', pose: null, sample: 0 }];
+    game.ghostBestLap = game.player.lapTimes[0] || 0;
+    showBanner(game.fx, 'LAP 2 — REVERSE!', 'the chevrons flip — your ghost races you backwards', 2.6);
+  } else if (game.lap === 3) {
+    game.direction = 1;
+    // Two ghosts race the rain lap: your lap-1 run forward, and your lap-2
+    // run flipped back to forward — both of your past selves at once.
+    game.ghosts = [
+      { poses: game.recordings.lap1, reverse: false, label: 'LAP 1 GHOST', pose: null, sample: 0 },
+      { poses: game.recordings.lap2, reverse: true, label: 'LAP 2 GHOST', pose: null, sample: 0 },
+    ];
+    spawnRain(game.fx, VIEW.width, VIEW.height, 70);
+    showBanner(game.fx, 'LAP 3 — RAIN!', 'two ghosts now — and puddles steal your grip', 2.6);
+  } else if (game.lap > RACE.laps) {
+    finishRace(game);
+  }
+}
+
+function finishRace(game) {
+  game.phase = 'finish';
+  game.player.finished = true;
+  game.player.finishTime = game.raceTime;
+  // Recompute progress with the final lap counts before ranking: the last
+  // step's values are from before the crossing and would rank the winner P4.
+  for (const car of game.cars) updateProgress(car, game.track, game.direction);
+  const ghostLap = game.player.lapTimes[0] || 0;
+  game.ghostBeat = game.bestLap > 0 && ghostLap > 0 && game.bestLap < ghostLap;
+  playFanfare(game.sound);
+  spawnConfetti(game.fx, VIEW.width / 2, 200, 120);
+  updateStandings(game);
+}
+
+function hudState(game) {
+  let ghostGap = null;
+  const g = game.ghosts[0];
+  if (g && g.pose && game.phase === 'race') {
+    const ghostProgress = progressAt(game.track, g.sample ?? 0, game.lap, game.direction);
+    const gapPx = (game.player.progress - ghostProgress) * game.track.length;
+    ghostGap = -gapPx / Math.max(60, Math.abs(game.player.speed));
+  }
+  return {
+    player: game.player,
+    standings: game.standings,
+    clock: game.clock,
+    lap: game.lap,
+    direction: game.direction,
+    ghostGap,
+    raceTime: game.raceTime,
+  };
+}
+
+function updateStatusLine(game, dt) {
+  game._statusT += dt;
+  if (!game.statusEl || game._statusT < 0.25) return;
+  game._statusT = 0;
+  const pos = game.standings.position;
+  const speed = Math.round(Math.abs(game.player.speed) * 0.9);
+  game.statusEl.textContent = game.phase === 'title'
+    ? 'Ghost Revenge GP. Press Enter to race.'
+    : `Lap ${Math.min(game.lap, 3)} of 3, position ${pos} of 4, speed ${speed} kilometres per hour.`;
+}
+
+// Browser bootstrap: the page loads this module and the game starts.
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  const params = new URLSearchParams(window.location.search);
+  const canvas = document.getElementById('game');
+  const statusEl = document.getElementById('status');
+  const game = createGame(canvas, { statusEl });
+  if (params.has('shot')) {
+    import('./shots.js').then((m) => m.runShot(params.get('shot'), game, canvas));
+  }
+  game.bestLapText = formatRaceTime;
+}
