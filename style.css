@@ -17,8 +17,9 @@ main {
 }
 
 canvas#game {
-  width: min(1280px, 98vw);
-  height: auto;
+  width: 1280px;
+  height: 720px;
+  flex: none;
   border-radius: 10px;
   box-shadow: 0 12px 44px rgba(0, 0, 0, 0.55);
   background: #1d2a1d;

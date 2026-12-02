@@ -59,7 +59,7 @@ export const CAR = {
 export const PLAYER_STYLE = { name: 'YOU', color: '#e63946', trim: '#ffd166', shape: 'wedge' };
 export const RIVAL_STYLES = [
   { name: 'VOLT', color: '#f4a261', trim: '#264653', shape: 'wedge', topFactor: 0.965, wander: 15, caution: 1.0 },
-  { name: 'MIRA', color: '#9b5de5', trim: '#f1fa8c', shape: 'round', topFactor: 0.982, wander: 10, caution: 0.97 },
+  { name: 'MIRA', color: '#9b5de5', trim: '#f1fa8c', shape: 'round', topFactor: 0.976, wander: 10, caution: 1.0 },
   { name: 'JUNIPER', color: '#00b4d8', trim: '#ffffff', shape: 'boxy', topFactor: 0.948, wander: 20, caution: 1.08 },
 ];
 
