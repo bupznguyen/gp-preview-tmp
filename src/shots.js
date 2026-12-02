@@ -27,7 +27,7 @@ export function stageShot(race, name, renderer) {
     race.startRace(null);
     race.mode = 'racing';
     race.autopilot = true;
-    run(24);
+    run(8.5);
     race.effects.smoke(race.player.x, race.player.y);
   } else if (name === 'reverse') {
     race.startRace(null);
@@ -39,6 +39,8 @@ export function stageShot(race, name, renderer) {
     race.banner.t = 0.5;
   } else if (name === 'end') {
     for (const car of race.cars) if (car.ai) car.ai.topFactor *= 0.93;
+    race.playerAiProfile.topFactor = 1.03;
+    race.playerAiProfile.caution = 0.9;
     race.startRace(null);
     race.mode = 'racing';
     race.autopilot = true;
